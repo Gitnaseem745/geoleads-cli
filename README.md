@@ -8,7 +8,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/geoleads.svg?style=flat-square)](https://www.npmjs.com/package/geoleads)
 [![CI](https://img.shields.io/github/actions/workflow/status/Gitnaseem745/geoleads-cli/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/Gitnaseem745/geoleads-cli/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](https://opensource.org/licenses/MIT)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-success?style=flat-square)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-success?style=flat-square)](https://nodejs.org/)
 
 <img src="https://raw.githubusercontent.com/Gitnaseem745/geoleads-cli/main/public/demo.svg" alt="GeoLeads Google Maps scraper finding dentists in Jaipur without a website and ranking them by lead score" width="100%">
 
@@ -30,7 +30,7 @@ It runs on your own computer, so your searches and leads stay private, and it is
 
 ## 🚀 Quick start
 
-You need [Node.js](https://nodejs.org/) 18 or newer.
+You need [Node.js](https://nodejs.org/) 20 or newer.
 
 ```bash
 npm install -g geoleads

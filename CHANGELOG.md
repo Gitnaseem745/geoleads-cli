@@ -33,6 +33,7 @@ The biggest release so far: GeoLeads now tells you who to call first, covers who
 
 ### Changed
 
+- **Requires Node.js 20 or newer.** Node 18 reached end of life in April 2025, and the HTML parser GeoLeads uses no longer supports it.
 - Duplicates are detected by Google place ID (or name + address), so chain branches are no longer merged.
 - Each browser is reused for all of its searches, and a stuck listing no longer stops the whole search.
 - Website visits stop at the first page with an email, and respect `robots.txt`.
