@@ -4,17 +4,25 @@ node_modules/
 # TypeScript compiled output
 dist/
 
-# Excel Outputs
+# Outputs
 *.xlsx
 *.csv
+*.geoleads-state.json
 
 # Text configs / inputs
 *.txt
+!lists/*.txt
+!examples/*.txt
 
 # Ignore all markdown files except README and the roadmap
 *.md
 !README.md
 !Future_Features.md
+!CHANGELOG.md
+!CONTRIBUTING.md
+!SECURITY.md
+!.github/**/*.md
+!examples/*.md
 
 # OS generated files
 .DS_Store
@@ -27,8 +35,9 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# Ignore all examples
-examples/
 
 # Test scripts
 test_*.js
+
+# Compiled tests
+.test-dist/

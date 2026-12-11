@@ -1,287 +1,247 @@
-import type { Browser, Page, HTTPRequest } from 'puppeteer-core';
-import { launchBrowser } from './browser';
-import { extractEmails, extractSocialLinks } from '../parser/extractData';
-import { isSocialMediaUrl } from '../utils/validators';
-import { randomDelay, shortDelay, mediumDelay } from '../utils/delay';
-import { isStopping } from '../utils/autosave';
-import logger from '../utils/logger';
-import type { Business, ScrapeOptions } from '../types';
+/**
+ * Google Maps scraping: search results (the listing feed) and place details.
+ *
+ * One MapsSession per browser keeps two tabs open: the search results, which can
+ * be scrolled for more listings at any time, and a tab for place details.
+ */
+
+import type { Browser, Page } from 'puppeteer-core';
+import { parseMapsUrl, parseLocaleNumber } from '../parser/extractData';
+import { randomDelay, shortDelay } from '../utils/delay';
+import { emptyBusiness, type Business } from '../types';
+
+/** Google answered with its "unusual traffic" page. */
+export class BlockedError extends Error {
+  constructor() {
+    super('Google is asking to slow down (unusual traffic page).');
+  }
+}
+
+/** What to search: a query, optionally centred on a grid cell, or a single place URL. */
+export interface SearchTarget {
+  query: string;
+  cell?: { lat: number; lng: number; zoom: number };
+  placeUrl?: string;
+}
 
 const USER_AGENTS: string[] = [
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
 ];
 
-function getRandomUA(): string {
+export function getRandomUA(): string {
   return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
 }
 
-export async function scrapeGoogleMaps(query: string, limit: number, opts: ScrapeOptions = {}): Promise<Business[]> {
-  const { headful = false, skipEmails = false, onProgress = null, onUpdate, logPrefix = '' } = opts;
-  const businesses: Business[] = [];
-  let browser: Browser | undefined;
+export async function preparePage(page: Page, lang: string): Promise<void> {
+  await page.setUserAgent(getRandomUA());
+  await page.setExtraHTTPHeaders({ 'Accept-Language': `${lang},en;q=0.8` });
+}
 
-  const log = {
-    info: (msg: string) => logger.info(`${logPrefix}${msg}`),
-    dim: (msg: string) => logger.dim(`${logPrefix}${msg}`),
-    warn: (msg: string) => logger.warn(`${logPrefix}${msg}`),
-    error: (msg: string) => logger.error(`${logPrefix}${msg}`),
-    progress: (current: number, total: number, label: string) => logger.progress(current, total, `${logPrefix}${label}`),
-  };
+async function assertNotBlocked(page: Page): Promise<void> {
+  const url = page.url();
+  if (url.includes('/sorry/')) throw new BlockedError();
+  const captcha = await page.$('#captcha-form, form[action*="/sorry/"]').catch(() => null);
+  if (captcha) throw new BlockedError();
+}
 
-  try {
-    const vpW = 1280 + Math.floor(Math.random() * 200);
-    const vpH = 800 + Math.floor(Math.random() * 100);
+/**
+ * Google's cookie consent page (shown in the EU/UK). Chooses "Reject all",
+ * found by the form's hidden field rather than its label, so it works in every language.
+ */
+async function handleConsent(page: Page): Promise<void> {
+  if (!page.url().includes('consent.google.')) return;
+  const clicked = await page.evaluate(() => {
+    const forms = Array.from(document.querySelectorAll('form'));
+    const reject = forms.find((f) => f.querySelector('input[name="set_eom"][value="true"]')) || forms[0];
+    const button = reject?.querySelector('button, input[type="submit"]') as HTMLElement | null;
+    button?.click();
+    return !!button;
+  });
+  if (clicked) await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
+}
 
-    log.info(`Launching browser (${headful ? 'headful' : 'headless'} mode)...`);
+function searchUrl(target: SearchTarget, lang: string): string {
+  const where = target.cell ? `/@${target.cell.lat.toFixed(6)},${target.cell.lng.toFixed(6)},${target.cell.zoom}z` : '';
+  return `https://www.google.com/maps/search/${encodeURIComponent(target.query)}${where}?hl=${encodeURIComponent(lang)}`;
+}
 
-    browser = await launchBrowser({ headful, width: vpW, height: vpH });
+/** Same place even if the URL's tracking parameters differ. */
+function listingKey(url: string): string {
+  return parseMapsUrl(url).cid || url.split('?')[0];
+}
 
-    const page: Page = await browser.newPage() as unknown as Page;
-    await page.setUserAgent(getRandomUA());
-    await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
+/** Listing URLs of a search, loaded on demand by scrolling the results. */
+export class ListingFeed {
+  private queue: string[] = [];
+  private seen = new Set<string>();
+  private ended = false;
+  private idleScrolls = 0;
 
-    // ── Step 1: Navigate directly to Google Maps ──────────────────
-    log.info(`Searching Maps for: "${query}"`);
-    const encodedQuery = encodeURIComponent(query);
-    await page.goto(`https://www.google.com/maps/search/${encodedQuery}`, {
-      waitUntil: 'networkidle2',
-      timeout: 30000,
-    });
-    await mediumDelay();
-
-    // Handle cookie consent if it appears
-    try {
-      const consentBtn = await page.$('button[aria-label*="Accept all"], button[aria-label*="Agree"]');
-      if (consentBtn) { await consentBtn.click(); await shortDelay(); }
-    } catch (e) { /* ignore */ }
-
-    // ── Step 2: Scroll and collect listing URLs ──────────────────
-    log.info('Looking for business listings...');
-    const listingUrls = new Set<string>();
-
-    let scrollAttempts = 0;
-    let prevCount = 0;
-    
-    // Check if it's already a single result (direct place page)
-    const isSingleResult = await page.evaluate(() => {
-      return document.querySelector('h1.DUwDvf') !== null && document.querySelector('div[role="feed"]') === null;
-    });
-
-    if (isSingleResult) {
-      log.info('Found direct single result page.');
-      listingUrls.add(page.url());
-    } else {
-      while (listingUrls.size < limit && scrollAttempts < 20) {
-        const urls = await page.evaluate(() => {
-          return Array.from(document.querySelectorAll('a[href*="/maps/place/"]')).map(a => (a as HTMLAnchorElement).href);
-        });
-        
-        urls.forEach(u => listingUrls.add(u));
-        if (listingUrls.size >= limit) break;
-        
-        if (urls.length === prevCount) {
-          scrollAttempts++;
-        } else {
-          scrollAttempts = 0;
-          prevCount = urls.length;
-        }
-
-        // Scroll the feed
-        const scrolled = await page.evaluate(() => {
-          const feed = document.querySelector('div[role="feed"]') || document.querySelectorAll('.m6QErb')[1];
-          if (feed) {
-            feed.scrollTop = feed.scrollHeight;
-            return true;
-          }
-          return false;
-        });
-        
-        if (!scrolled) break; // Couldn't find scrollable container
-        await randomDelay(1000, 2000);
-      }
-    }
-
-    const urlsToScrape = Array.from(listingUrls).slice(0, limit);
-    if (urlsToScrape.length === 0) {
-      log.warn('No business listings found on this page. Stopping.');
-      return businesses;
-    }
-
-    log.info(`Found ${urlsToScrape.length} listings, starting extraction...`);
-
-    // ── Step 3: Extract detail from each listing URL ──────────────
-    let totalProcessed = 0;
-    for (const url of urlsToScrape) {
-      if (isStopping()) break;
-      try {
-        totalProcessed++;
-        if (onProgress) onProgress(totalProcessed, limit);
-
-        await page.goto(url, { waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
-        await page.waitForSelector('h1', { timeout: 8000 }).catch(() => {});
-        await shortDelay();
-
-        const info = await extractFromMapsDetailPanel(page);
-
-        if (!info.name) {
-          log.warn(`Listing ${totalProcessed}: Could not extract name, skipping.`);
-          continue;
-        }
-
-        // Progress bar (only business name as requested)
-        log.progress(totalProcessed, urlsToScrape.length, info.name);
-
-        let website = info.website || '';
-        const extractedSocials: Partial<Business> = {};
-
-        if (website && isSocialMediaUrl(website)) {
-          log.warn(`Found social media URL instead of website: ${website}`);
-          const lowerUrl = website.toLowerCase();
-          if (lowerUrl.includes('facebook.com') || lowerUrl.includes('fb.com')) extractedSocials.facebook = website;
-          else if (lowerUrl.includes('instagram.com')) extractedSocials.instagram = website;
-          else if (lowerUrl.includes('twitter.com') || lowerUrl.includes('x.com')) extractedSocials.twitter = website;
-          else if (lowerUrl.includes('linkedin.com')) extractedSocials.linkedin = website;
-          
-          website = '';
-        }
-
-        const business: Business = {
-          name: info.name,
-          website: website,
-          phone: info.phone || '',
-          email: '',
-          address: info.address || '',
-          facebook: extractedSocials.facebook || '',
-          instagram: extractedSocials.instagram || '',
-          twitter: extractedSocials.twitter || '',
-          linkedin: extractedSocials.linkedin || '',
-        };
-
-        // Record the lead before the slow website visit, so it is saved even if
-        // the run is stopped while looking for an email.
-        businesses.push(business);
-        onUpdate?.(businesses);
-
-        if (website && !skipEmails) {
-          const webData = await scrapeDataFromWebsite(browser, website);
-          business.email = webData.email || '';
-          business.facebook = webData.facebook || business.facebook;
-          business.instagram = webData.instagram || business.instagram;
-          business.twitter = webData.twitter || business.twitter;
-          business.linkedin = webData.linkedin || business.linkedin;
-          onUpdate?.(businesses);
-        }
-
-        if (businesses.length >= limit) break;
-        await randomDelay(1000, 2000);
-      } catch (err) {
-        if (!isStopping()) log.warn(`Error processing listing ${totalProcessed}: ${(err as Error).message}`);
-      }
-    }
-
-  } catch (err) {
-    if (!isStopping()) log.error(`Scraper error: ${(err as Error).message}`);
-  } finally {
-    if (browser) {
-      await browser.close().catch(() => {}); // a crashed browser must not discard results
-      if (!isStopping()) log.info('Browser closed.');
-    }
+  constructor(private readonly page: Page | null, initial: string[] = []) {
+    for (const url of initial) this.add(url);
+    if (!page) this.ended = true;
   }
 
-  // The exit handler is saving and will end the process; don't let the caller race it.
-  if (isStopping()) await new Promise<never>(() => {});
+  private add(url: string): boolean {
+    const key = listingKey(url);
+    if (this.seen.has(key)) return false;
+    this.seen.add(key);
+    this.queue.push(url);
+    return true;
+  }
 
-  return businesses;
+  /** Next listing URL, or null when the results are exhausted. */
+  async next(): Promise<string | null> {
+    while (!this.queue.length && !this.ended) await this.loadMore();
+    return this.queue.shift() ?? null;
+  }
+
+  private async loadMore(): Promise<void> {
+    const page = this.page!;
+    const urls = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('a[href*="/maps/place/"]')).map((a) => (a as HTMLAnchorElement).href),
+    ).catch(() => [] as string[]);
+    const added = urls.filter((u) => this.add(u)).length;
+    if (added) {
+      this.idleScrolls = 0;
+      return;
+    }
+
+    const state = await page.evaluate(() => {
+      const feed = document.querySelector('div[role="feed"]');
+      if (!feed) return 'nofeed';
+      feed.scrollTop = feed.scrollHeight;
+      // The end-of-list marker has no stable text across languages; its class does.
+      return document.querySelector('span.HlvSq') ? 'end' : 'scrolled';
+    }).catch(() => 'nofeed');
+
+    this.idleScrolls++;
+    if (state !== 'scrolled' || this.idleScrolls >= 8) {
+      this.ended = true;
+      return;
+    }
+    await randomDelay(1000, 2000);
+  }
 }
 
-async function extractFromMapsDetailPanel(page: Page): Promise<{ name: string; website: string; phone: string; address: string }> {
-  return page.evaluate(() => {
-    const result = { name: '', website: '', phone: '', address: '' };
+export class MapsSession {
+  private searchPage?: Page;
+  private detailPage?: Page;
 
-    result.name = document.querySelector('h1')?.textContent?.trim() || '';
+  constructor(private readonly browser: Browser, private readonly lang: string) {}
 
-    const websiteBtn = document.querySelector('a[data-item-id="authority"]');
-    if (websiteBtn) result.website = websiteBtn.getAttribute('href') || '';
+  private async page(kind: 'search' | 'detail'): Promise<Page> {
+    const existing = kind === 'search' ? this.searchPage : this.detailPage;
+    if (existing && !existing.isClosed()) return existing;
+    const page = (await this.browser.newPage()) as unknown as Page;
+    await preparePage(page, this.lang);
+    if (kind === 'search') this.searchPage = page;
+    else this.detailPage = page;
+    return page;
+  }
 
-    const addressBtn = document.querySelector('button[data-item-id="address"]');
-    if (addressBtn) {
-      result.address = addressBtn.textContent?.trim() || '';
-      // Remove Google Maps icon prefix characters
-      result.address = result.address.replace(/^[\uE000-\uF8FF]\s*/, '').trim();
-    }
+  /** Start a search and return its listing feed. */
+  async search(target: SearchTarget): Promise<ListingFeed> {
+    if (target.placeUrl) return new ListingFeed(null, [target.placeUrl]);
 
-    const phoneBtn = document.querySelector('button[data-item-id^="phone:tel:"]');
-    if (phoneBtn) {
-      result.phone = phoneBtn.textContent?.trim() || '';
-    }
-
-    if (result.phone) {
-      result.phone = result.phone.replace(/[^\d+()\s-]/g, '').trim();
-    }
-    if (result.address) {
-      result.address = result.address.replace(/^Address:\s*/i, '').trim();
-      result.address = result.address.replace(/[\u2066\u2069]/g, '').trim();
-    }
-
-    return result;
-  });
-}
-
-async function scrapeDataFromWebsite(browser: Browser, url: string): Promise<Partial<Business>> {
-  let page: Page | undefined;
-  const result: Partial<Business> = { email: '' };
-  try {
-    page = await browser.newPage() as unknown as Page;
-    await page.setUserAgent(getRandomUA());
-    await page.setRequestInterception(true);
-
-    page.on('request', (req: HTTPRequest) => {
-      const type = req.resourceType();
-      if (['image', 'stylesheet', 'font', 'media'].includes(type)) {
-        req.abort();
-      } else {
-        req.continue();
-      }
-    });
-
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+    const page = await this.page('search');
+    await page.goto(searchUrl(target, this.lang), { waitUntil: 'networkidle2', timeout: 45000 });
+    await handleConsent(page);
+    await assertNotBlocked(page);
+    await page.waitForSelector('div[role="feed"], h1', { timeout: 10000 }).catch(() => {});
     await shortDelay();
 
-    let html = await page.content();
-    result.email = extractEmails(html)[0] || '';
-    const socials = extractSocialLinks(html);
-    Object.assign(result, socials);
+    // A query that matches one place opens that place directly.
+    const single = await page.evaluate(() => !document.querySelector('div[role="feed"]') && !!document.querySelector('h1')).catch(() => false);
+    if (single) return new ListingFeed(null, [page.url()]);
+    return new ListingFeed(page);
+  }
 
-    if (!result.email || !result.facebook || !result.instagram || !result.twitter || !result.linkedin) {
-      const contactPaths = ['/contact', '/contact-us', '/about', '/about-us'];
-      for (const cp of contactPaths) {
-        try {
-          await page.goto(new URL(cp, url).href, { waitUntil: 'domcontentloaded', timeout: 10000 });
-          await shortDelay();
-          html = await page.content();
-          
-          const moreEmails = extractEmails(html);
-          if (!result.email && moreEmails.length > 0) result.email = moreEmails[0];
-          
-          const moreSocials = extractSocialLinks(html);
-          if (!result.facebook) result.facebook = moreSocials.facebook;
-          if (!result.instagram) result.instagram = moreSocials.instagram;
-          if (!result.twitter) result.twitter = moreSocials.twitter;
-          if (!result.linkedin) result.linkedin = moreSocials.linkedin;
+  /** Details of one place. Returns a business without a name if the page did not load. */
+  async place(url: string): Promise<Business> {
+    const page = await this.page('detail');
+    await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 }).catch(() => {});
+    await handleConsent(page);
+    await assertNotBlocked(page);
+    await page.waitForSelector('h1', { timeout: 8000 }).catch(() => {});
+    await shortDelay();
 
-          if (result.email && result.facebook && result.instagram && result.twitter && result.linkedin) break;
-        } catch { /* ignore */ }
-      }
+    const raw = await page.evaluate(() => {
+      const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      const h1 = document.querySelector('h1.DUwDvf') || document.querySelector('h1');
+      const header = h1?.closest('div.TIHn2') || h1?.parentElement?.parentElement?.parentElement || null;
+      const rating = document.querySelector('div.F7nice span[aria-hidden="true"]');
+      const reviews = Array.from(document.querySelectorAll('div.F7nice span[role="img"], div.F7nice span[aria-label]'))
+        .map((e) => text(e))
+        .find((t) => /^\(?[\d.,\s]+\)?$/.test(t) && t.includes('('));
+
+      const hours = Array.from(document.querySelectorAll('table tr button[data-value]'))
+        .map((b) => b.getAttribute('data-value') || '')
+        .filter(Boolean);
+      const headerText = text(header);
+      const price = Array.from(header?.querySelectorAll('span') || [])
+        .map((s) => text(s))
+        .find((t) => /^[₹$€£¥₩₺₽]{1,4}(\s?[\d.,]+\s?[–-]\s?[\d.,]+)?$/.test(t)) || '';
+
+      return {
+        name: text(h1),
+        rating: text(rating),
+        reviews: reviews || '',
+        category: text(document.querySelector('button.DkEaL')) || text(document.querySelector('span.DkEaL')),
+        website: document.querySelector('a[data-item-id="authority"]')?.getAttribute('href') || '',
+        address: text(document.querySelector('button[data-item-id="address"]')),
+        phone: text(document.querySelector('button[data-item-id^="phone:tel:"]')),
+        hours: hours.join('; '),
+        price,
+        closed: (headerText.match(/(Permanently|Temporarily) closed/i) || [''])[0],
+        url: location.href,
+      };
+    });
+
+    const business = emptyBusiness();
+    if (!raw.name) return business;
+
+    const fromListing = parseMapsUrl(url);
+    const fromPage = parseMapsUrl(raw.url);
+    let website = raw.website;
+    if (website.includes('google.com/url')) {
+      try {
+        website = new URL(website).searchParams.get('q') || website;
+      } catch { /* keep as is */ }
     }
 
-    return result;
-  } catch {
-    return result;
-  } finally {
-    if (page) await page.close().catch(() => {});
+    Object.assign(business, {
+      name: raw.name,
+      category: raw.category,
+      rating: parseLocaleNumber(raw.rating),
+      reviews: raw.reviews ? parseLocaleNumber(raw.reviews) : undefined,
+      website,
+      address: raw.address.replace(/^[-]\s*/, '').replace(/^Address:\s*/i, '').replace(/[⁦⁩]/g, '').trim(),
+      phone: raw.phone.replace(/[^\d+()\s-]/g, '').trim(),
+      hours: raw.hours.replace(/ /g, ' '),
+      priceLevel: raw.price,
+      businessStatus: raw.closed ? raw.closed.replace(/^./, (c) => c.toUpperCase()) : 'Operational',
+      cid: fromListing.cid || fromPage.cid,
+      placeId: fromListing.placeId || fromPage.placeId,
+      latitude: fromListing.latitude ?? fromPage.latitude,
+      longitude: fromListing.longitude ?? fromPage.longitude,
+      mapsUrl: raw.url.split('?')[0],
+    });
+    if (business.cid) business.mapsUrl = `https://www.google.com/maps?cid=${BigInt(business.cid.split(':')[1]).toString()}`;
+    return business;
+  }
+
+  /** Replace the details tab, e.g. after a page got stuck. */
+  async resetDetailPage(): Promise<void> {
+    await this.detailPage?.close().catch(() => {});
+    this.detailPage = undefined;
+  }
+
+  async close(): Promise<void> {
+    await this.searchPage?.close().catch(() => {});
+    await this.detailPage?.close().catch(() => {});
   }
 }

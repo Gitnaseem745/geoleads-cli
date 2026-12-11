@@ -1,0 +1,8 @@
+{
+  "limit": 30,
+  "lang": "en",
+  "country": "IN",
+  "score": "web-design",
+  "concurrency": 2,
+  "exclude-personal-emails": true
+}

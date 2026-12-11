@@ -1,27 +1,54 @@
 {
   "name": "geoleads",
-  "version": "1.3.2",
-  "description": "CLI tool for extracting business leads from Google Maps",
-  "main": "dist/index.js",
+  "version": "2.0.0",
+  "description": "Free Google Maps scraper and lead generation CLI: extract business leads with phone, WhatsApp, email, website, reviews and a lead score to Excel, CSV or JSON. Grid search, web dashboard, MCP server, no API key.",
+  "main": "dist/lib.js",
+  "types": "dist/lib.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/lib.d.ts",
+      "default": "./dist/lib.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "geoleads": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "lists"
   ],
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "npx ts-node src/index.ts",
-    "prepublishOnly": "npm run build"
+    "test": "tsc -p tsconfig.test.json && node scripts/run-tests.js",
+    "prepublishOnly": "npm run build && npm test"
   },
   "keywords": [
-    "scraper",
+    "google-maps-scraper",
     "google-maps",
+    "maps-scraper",
+    "google-places",
     "lead-generation",
+    "lead-scraper",
+    "business-leads",
+    "leads",
+    "email-extractor",
+    "email-scraper",
+    "local-business",
+    "b2b",
+    "sales-prospecting",
+    "cold-outreach",
+    "whatsapp",
+    "web-scraping",
+    "scraper",
+    "puppeteer",
     "excel",
+    "csv",
+    "mcp",
+    "mcp-server",
     "cli",
-    "geoleads",
     "typescript"
   ],
   "author": "Naseem Ansari (Gitnaseem745)",
@@ -39,10 +66,9 @@
   },
   "dependencies": {
     "@puppeteer/browsers": "^2.6.1",
-    "chalk": "^4.1.2",
     "cheerio": "^1.0.0",
     "exceljs": "^4.4.0",
-    "ora": "^5.4.1",
+    "libphonenumber-js": "^1.13.18",
     "puppeteer-core": "^23.11.1",
     "puppeteer-extra": "^3.3.6",
     "puppeteer-extra-plugin-stealth": "^2.11.2",

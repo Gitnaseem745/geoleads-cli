@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "geoleads": {
+      "command": "npx",
+      "args": ["-y", "geoleads", "mcp"]
+    }
+  }
+}

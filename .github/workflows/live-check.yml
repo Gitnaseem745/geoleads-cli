@@ -1,0 +1,44 @@
+# Runs a real search every day, so a Google Maps page change is noticed quickly.
+name: Live check
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Search Google Maps
+        run: node dist/index.js "cafes in London" -l 3 --skip-emails --no-history --no-update-check --quiet -o live.json
+      - name: Check the results
+        run: |
+          node -e '
+            const leads = require("./live.json");
+            const ok = leads.filter((b) => b.name && b.address && b.rating);
+            console.log(JSON.stringify(leads, null, 2));
+            if (ok.length < 2) { console.error("Expected at least 2 complete leads, got " + ok.length); process.exit(1); }
+          '
+      - name: Open an issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(gh issue list --label live-check --state open --json number --jq '.[0].number')" ]; then
+            gh label create live-check --color B60205 --description "Daily live check failed" 2>/dev/null || true
+            gh issue create --label live-check \
+              --title "Live check failed: Google Maps scraping may be broken" \
+              --body "The daily live search returned too few complete results. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi

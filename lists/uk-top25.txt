@@ -1,0 +1,26 @@
+# 25 largest cities in the United Kingdom
+London
+Birmingham
+Manchester
+Glasgow
+Leeds
+Liverpool
+Sheffield
+Edinburgh
+Bristol
+Leicester
+Coventry
+Bradford
+Cardiff
+Belfast
+Nottingham
+Newcastle upon Tyne
+Brighton
+Southampton
+Portsmouth
+Plymouth
+Reading
+Aberdeen
+Derby
+Stoke-on-Trent
+Wolverhampton

@@ -1,9 +1,10 @@
 /**
  * Random delay utility for human-like browsing behavior.
- * Supports a speed multiplier for fast mode.
+ * Supports a speed multiplier for fast mode, and slows down automatically
+ * when Google signals too many requests.
  */
 
-/** Global speed multiplier (1.0 = normal, 0.25 = fast) */
+/** Global speed multiplier (1.0 = normal, 0.25 = fast, up to 4 when slowed down) */
 let speedMultiplier = 1.0;
 
 /**
@@ -11,7 +12,17 @@ let speedMultiplier = 1.0;
  * @param multiplier - 1.0 = normal speed, 0.25 = 4x faster
  */
 export function setSpeed(multiplier: number): void {
-  speedMultiplier = Math.max(0.1, Math.min(1.0, multiplier));
+  speedMultiplier = Math.max(0.1, Math.min(4, multiplier));
+}
+
+export function getSpeed(): number {
+  return speedMultiplier;
+}
+
+/** Double all delays (up to 4x the normal ones). Returns the new multiplier. */
+export function slowDown(): number {
+  setSpeed(Math.max(1, speedMultiplier * 2));
+  return speedMultiplier;
 }
 
 /**
@@ -37,4 +48,8 @@ export function mediumDelay(): Promise<void> {
 /** Long delay for heavy operations. */
 export function longDelay(): Promise<void> {
   return randomDelay(4000, 7000);
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

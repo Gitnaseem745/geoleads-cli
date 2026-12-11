@@ -1,0 +1,6 @@
+# One entry per line: phone number, email, website domain or business name.
+# Copy to ~/.geoleads/do-not-contact.txt to apply it to every run.
++91 98765 43210
+owner@example-business.com
+competitor-site.com
+My Own Company

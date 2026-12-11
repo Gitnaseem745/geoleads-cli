@@ -67,6 +67,8 @@ async function launchPath(executablePath: string, { headful = false, width = 128
       `--window-size=${width},${height}`,
     ],
     defaultViewport: { width, height },
+    // A stuck page fails after 45 s instead of the default 3 minutes
+    protocolTimeout: 45000,
     // Puppeteer's own handlers exit immediately; ours save the results first.
     handleSIGINT: false,
     handleSIGTERM: false,

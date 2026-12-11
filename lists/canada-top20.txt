@@ -1,0 +1,21 @@
+# 20 largest cities in Canada
+Toronto, ON
+Montreal, QC
+Calgary, AB
+Ottawa, ON
+Edmonton, AB
+Winnipeg, MB
+Mississauga, ON
+Vancouver, BC
+Brampton, ON
+Hamilton, ON
+Surrey, BC
+Quebec City, QC
+Halifax, NS
+Laval, QC
+London, ON
+Markham, ON
+Vaughan, ON
+Gatineau, QC
+Saskatoon, SK
+Kitchener, ON

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Chrome / browser errors
+    url: https://github.com/Gitnaseem745/geoleads-cli#chrome-browser-errors
+    about: Most browser problems are solved by the troubleshooting guide.

@@ -8,8 +8,8 @@ import logger from './logger';
 /** Writes the current results to disk and returns the path written. */
 type SaveFn = () => Promise<string>;
 
-/** Saver for the results being collected right now, flushed on exit. */
-let activeSaver: AutoSaver | null = null;
+/** Savers of the results being collected right now, flushed on exit. */
+const activeSavers = new Set<AutoSaver>();
 let stopping = false;
 
 /** True once the process has been asked to exit. */
@@ -26,7 +26,14 @@ export class AutoSaver {
   private warned = false;
 
   constructor(private readonly save: SaveFn) {
-    activeSaver = this;
+    activeSavers.add(this);
+  }
+
+  /** Stop flushing this saver on exit (its job is over). */
+  dispose(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    activeSavers.delete(this);
   }
 
   /** Call whenever results changed. Saves in the background. */
@@ -87,17 +94,23 @@ export class AutoSaver {
 }
 
 /** Save everything collected so far, then exit. */
-async function saveAndExit(reason: string, exitCode: number): Promise<void> {
+export async function saveAndExit(reason: string, exitCode: number): Promise<void> {
   if (stopping) process.exit(exitCode); // second Ctrl+C: do not wait
   stopping = true;
   logger.warn(`${reason} — saving results...`);
-  try {
-    await activeSaver?.flush();
-    if (activeSaver?.lastSavedPath) logger.success(`Results so far saved: ${activeSaver.lastSavedPath}`);
-    else logger.info('No new results to save.');
-  } catch (err) {
-    logger.error(`Could not save results: ${(err as Error).message}`);
+  let saved = false;
+  for (const saver of activeSavers) {
+    try {
+      await saver.flush();
+      if (saver.lastSavedPath) {
+        logger.success(`Results so far saved: ${saver.lastSavedPath}`);
+        saved = true;
+      }
+    } catch (err) {
+      logger.error(`Could not save results: ${(err as Error).message}`);
+    }
   }
+  if (!saved) logger.info('No new results to save.');
   process.exit(exitCode); // Puppeteer kills its Chrome processes on 'exit'
 }
 
@@ -112,9 +125,14 @@ export function installExitHandlers(): void {
     // Ctrl+Z: save, then really suspend (resume with `fg`)
     process.on('SIGTSTP', () => {
       const suspend = () => { process.kill(process.pid, 'SIGSTOP'); };
-      (activeSaver?.flush() ?? Promise.resolve()).then(suspend, suspend);
+      Promise.allSettled([...activeSavers].map((s) => s.flush())).then(suspend);
     });
   }
   process.on('uncaughtException', (err) => void saveAndExit(`Unexpected error: ${err.message}`, 1));
   process.on('unhandledRejection', (err) => void saveAndExit(`Unexpected error: ${(err as Error)?.message ?? err}`, 1));
+}
+
+/** Save all pending results now (used when pausing). */
+export async function flushAllSavers(): Promise<void> {
+  await Promise.allSettled([...activeSavers].map((s) => s.flush()));
 }
