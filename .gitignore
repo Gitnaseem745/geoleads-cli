@@ -11,9 +11,10 @@ dist/
 # Text configs / inputs
 *.txt
 
-# Ignore all markdown files except README
+# Ignore all markdown files except README and the roadmap
 *.md
 !README.md
+!Future_Features.md
 
 # OS generated files
 .DS_Store

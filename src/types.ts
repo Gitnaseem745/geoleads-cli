@@ -28,6 +28,7 @@ export interface ParsedArgs {
   concurrency: number;
   fast: boolean;
   skipEmails: boolean;
+  chromePath?: string;
 }
 
 /** Options passed to the scraper. */
@@ -35,6 +36,8 @@ export interface ScrapeOptions {
   headful?: boolean;
   skipEmails?: boolean;
   onProgress?: ((current: number, total: number) => void) | null;
+  /** Called with all results so far each time one is added or enriched. */
+  onUpdate?: (results: Business[]) => void;
   logPrefix?: string;
 }
 

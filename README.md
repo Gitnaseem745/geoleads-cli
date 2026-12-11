@@ -29,6 +29,8 @@ Version 1.3.0 introduces a major architecture shift, migrating from traditional 
 - 📧 **Intelligent Email Discovery**: Automatically crawls discovered business websites (scanning homepages, `/contact`, and `/about` pages) using heuristic regex matching to find valid email addresses.
 - ⚡ **Bulk Lead Generation**: Built-in multi-keyword and multi-city processing capabilities with worker pools to scrape thousands of leads in a single run.
 - 📊 **Enterprise Excel Exports**: Generates beautiful `.xlsx` files with structured columns, frozen headers, clickable hyperlinked cells, and a built-in **Remarks** column for calling/sales notes.
+- 💾 **Continuous Auto-Save**: Results are written to the Excel file as they are scraped, so pressing `Ctrl+C`, closing the terminal, or a crash never costs you the leads found so far.
+- 🌐 **Automatic Browser Setup**: Uses your installed Chrome, Edge, Brave, or Chromium, and downloads Chrome by itself if you have none.
 - 🔄 **Smart Deduplication**: Prevents duplicate entries based on business names inside processing batches.
 
 ---
@@ -137,6 +139,8 @@ geoleads "[keyword] in [city]" -k keywords.txt -p cities.txt -l 20 -c 5 --fast -
 | `--concurrency`| `-c`| `1` | Number of simultaneous browsers for batch mode (Max 10). |
 | `--fast` | | `false` | Reduces built-in delays by 75% for rapid execution. |
 | `--skip-emails`| | `false` | Bypasses navigating to individual websites to locate emails. |
+| `--chrome-path` | | auto | Path to a specific Chrome, Edge, Brave, or Chromium executable. |
+| `--install-browser` | | | Downloads (or repairs) Chrome for GeoLeads, then exits. No query needed. |
 | `--help` | `-h` | | Displays the help menu and examples. |
 
 ---
@@ -157,6 +161,67 @@ Each scraped business includes the following fields in the exported Excel file:
 | **Twitter** | Twitter/X profile URL (if found) |
 | **LinkedIn** | LinkedIn profile URL (if found) |
 | **Remarks** | **NEW**: Empty styled column for sales notes and call status |
+
+---
+
+### 💾 Auto-save
+
+You can stop a run at any time with `Ctrl+C`; everything scraped so far is already in your Excel file.
+
+- **Starting a new run with the same `--output`** keeps the earlier file as `results.previous.xlsx`. Only one earlier file is kept, so use a different `--output` name for results you want to keep.
+- **If the file is open in Excel**, it cannot be overwritten, so results go to `results.unlocked-copy.xlsx` instead.
+
+---
+
+## 🔧 Troubleshooting
+
+### Chrome browser errors
+
+*"Could not find Chrome"*, *"Failed to launch the browser process"*, or *"No working Chrome / Chromium browser was found"*.
+
+GeoLeads finds or downloads a browser automatically, so first make sure you have the latest version:
+
+```bash
+npm install -g geoleads@latest
+```
+
+If the error remains, try these in order:
+
+**1. Download or repair the browser** (about 150 MB)
+
+```bash
+geoleads --install-browser
+```
+
+**2. Install [Google Chrome](https://www.google.com/chrome/)** the usual way, then run GeoLeads again. It is detected automatically.
+
+**3. Tell GeoLeads where your browser is**
+
+```bash
+# Windows
+geoleads "cafes in Pune" --chrome-path="C:\Program Files\Google\Chrome\Application\chrome.exe"
+
+# macOS
+geoleads "cafes in Pune" --chrome-path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+# Linux
+geoleads "cafes in Pune" --chrome-path="/usr/bin/google-chrome"
+```
+
+To make it permanent, set the `GEOLEADS_CHROME_PATH` environment variable to the same path.
+
+**Specific cases**
+
+| Situation | Fix |
+| :--- | :--- |
+| Linux: `error while loading shared libraries` | Install Chrome from its `.deb`, which adds the missing libraries: `wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && sudo apt install ./google-chrome-stable_current_amd64.deb` |
+| Raspberry Pi or other ARM Linux | No download exists for ARM. Run `sudo apt install chromium` |
+| Docker | Add `RUN apt-get update && apt-get install -y chromium` to a Debian-based image |
+| Office or school network blocks the download | Set `HTTPS_PROXY`, or install Chrome manually (step 2) |
+| No space or no permission in your home folder | Set `PUPPETEER_CACHE_DIR` to another folder |
+| Antivirus removes Chrome | Allow the `.cache/puppeteer` folder in your home folder, then repeat step 1 |
+
+Still stuck? [Open an issue](https://github.com/Gitnaseem745/geoleads-cli/issues) with your operating system, `node -v`, and the full error message.
 
 ---
 

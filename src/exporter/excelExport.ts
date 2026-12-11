@@ -5,6 +5,7 @@
  */
 
 import ExcelJS from 'exceljs';
+import fs from 'fs';
 import path from 'path';
 import logger from '../utils/logger';
 import type { Business } from '../types';
@@ -26,6 +27,71 @@ const COLUMNS: Partial<ExcelJS.Column>[] = [
 
 /** Color palette for alternating tab colors in batch mode */
 const TAB_COLORS: string[] = ['4472C4', '548235', 'BF8F00', 'C00000', '7030A0', '00B0F0'];
+
+/** Copies written because the real file was locked: output path → copy path */
+const lockedCopies = new Map<string, string>();
+
+/** Output files already written by this run */
+const writtenThisRun = new Set<string>();
+
+/** Insert a suffix before the extension: leads.xlsx → leads.previous.xlsx */
+function withSuffix(filePath: string, suffix: string): string {
+  const { dir, name, ext } = path.parse(filePath);
+  return path.join(dir, `${name}.${suffix}${ext}`);
+}
+
+/** Rename, retrying briefly because antivirus/indexers lock new files on Windows. */
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fs.promises.rename(from, to);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code || '';
+      if (attempt >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(code)) throw err;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+}
+
+/**
+ * Write a workbook atomically (temp file + rename), so being killed mid-save never
+ * leaves a corrupt file. If the target is locked, e.g. open in Excel, a
+ * ".unlocked-copy" file is written instead. Returns the path written.
+ */
+async function writeWorkbook(workbook: ExcelJS.Workbook, outputPath: string): Promise<string> {
+  const target = path.resolve(outputPath);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+
+  // Results are saved from the first lead on, so keep the last run's file around.
+  if (!writtenThisRun.has(target)) {
+    if (fs.existsSync(target)) {
+      const backup = withSuffix(target, 'previous');
+      await fs.promises.copyFile(target, backup);
+      logger.dim(`Existing file kept as: ${backup}`);
+    }
+    writtenThisRun.add(target);
+  }
+
+  const temp = withSuffix(target, 'tmp');
+  await workbook.xlsx.writeFile(temp);
+
+  try {
+    await renameWithRetry(temp, target);
+  } catch {
+    const copy = withSuffix(target, 'unlocked-copy');
+    await renameWithRetry(temp, copy);
+    if (!lockedCopies.has(target)) logger.warn(`${target} is open in another program. Saving to: ${copy}`);
+    lockedCopies.set(target, copy);
+    return copy;
+  }
+
+  const staleCopy = lockedCopies.get(target);
+  if (staleCopy) {
+    lockedCopies.delete(target);
+    await fs.promises.rm(staleCopy, { force: true }).catch(() => {});
+  }
+  return target;
+}
 
 /**
  * Style a worksheet with headers, rows, borders, and frozen header.
@@ -173,10 +239,7 @@ export async function exportToExcel(data: Business[], outputPath: string): Promi
 
   populateWorksheet(worksheet, data);
 
-  const resolvedPath = path.resolve(outputPath);
-  await workbook.xlsx.writeFile(resolvedPath);
-  logger.success(`Excel file saved: ${resolvedPath}`);
-  return resolvedPath;
+  return writeWorkbook(workbook, outputPath);
 }
 
 /**
@@ -190,7 +253,7 @@ export async function exportBatchToExcel(cityDataMap: Map<string, Business[]>, o
   let sheetIndex = 0;
   for (const [city, data] of cityDataMap) {
     // Excel sheet name max 31 chars, no special chars
-    const sheetName = sanitizeSheetName(city);
+    const sheetName = uniqueSheetName(workbook, city);
     const tabColor = TAB_COLORS[sheetIndex % TAB_COLORS.length];
 
     const worksheet = workbook.addWorksheet(sheetName, {
@@ -198,14 +261,10 @@ export async function exportBatchToExcel(cityDataMap: Map<string, Business[]>, o
     });
 
     populateWorksheet(worksheet, data, undefined, city);
-    logger.dim(`  Sheet "${sheetName}": ${data.length} entries`);
     sheetIndex++;
   }
 
-  const resolvedPath = path.resolve(outputPath);
-  await workbook.xlsx.writeFile(resolvedPath);
-  logger.success(`Excel file saved: ${resolvedPath}`);
-  return resolvedPath;
+  return writeWorkbook(workbook, outputPath);
 }
 
 /**
@@ -222,6 +281,7 @@ export async function exportBatchToExcel(cityDataMap: Map<string, Business[]>, o
 export async function exportMultiKeywordBatchToExcel(
   keywordCityDataMap: Map<string, Map<string, Business[]>>,
   outputPath: string,
+  inProgress: Set<string> = new Set(),
 ): Promise<string[]> {
   const outputDir = path.dirname(path.resolve(outputPath));
   const baseName = path.basename(outputPath, '.xlsx');
@@ -263,11 +323,11 @@ export async function exportMultiKeywordBatchToExcel(
         city: city.charAt(0).toUpperCase() + city.slice(1),
         count: data.length,
         keyword: keyword,
-        status: data.length > 0 ? '✔ Done' : '⚠ Empty',
+        status: inProgress.has(city) ? '⏳ Partial' : data.length > 0 ? '✔ Done' : '⚠ Empty',
       });
 
       // Add city sheet with data
-      const sheetName = sanitizeSheetName(city);
+      const sheetName = uniqueSheetName(workbook, city);
       const tabColor = TAB_COLORS[sheetIndex % TAB_COLORS.length];
 
       const worksheet = workbook.addWorksheet(sheetName, {
@@ -293,7 +353,7 @@ export async function exportMultiKeywordBatchToExcel(
 
     // File name: base_keywordSlug.xlsx
     const keywordSlug = keyword
-      .replace(/[^a-zA-Z0-9\s]/g, '')
+      .replace(/[^\p{L}\p{M}\p{N}\s]/gu, '')
       .trim()
       .replace(/\s+/g, '_')
       .substring(0, 40)
@@ -301,9 +361,7 @@ export async function exportMultiKeywordBatchToExcel(
     const fileName = `${baseName}_${keywordSlug}.xlsx`;
     const filePath = path.join(outputDir, fileName);
 
-    await workbook.xlsx.writeFile(filePath);
-    logger.dim(`  File "${fileName}": ${totalLeads} leads across ${cityDataMap.size} cities`);
-    createdFiles.push(filePath);
+    createdFiles.push(await writeWorkbook(workbook, filePath));
   }
 
   return createdFiles;
@@ -324,4 +382,16 @@ function sanitizeSheetName(name: string): string {
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
     .join(' ');
   return sanitized.substring(0, 31) || 'Sheet';
+}
+
+/** Sheet names must be unique (case-insensitive); ExcelJS throws otherwise. */
+function uniqueSheetName(workbook: ExcelJS.Workbook, name: string): string {
+  const base = sanitizeSheetName(name);
+  const taken = new Set(workbook.worksheets.map((ws) => ws.name.toLowerCase()));
+  let candidate = base;
+  for (let i = 2; taken.has(candidate.toLowerCase()); i++) {
+    const suffix = ` (${i})`;
+    candidate = base.substring(0, 31 - suffix.length) + suffix;
+  }
+  return candidate;
 }

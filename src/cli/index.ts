@@ -62,6 +62,14 @@ export function parseArgs(): ParsedArgs {
       default: false,
       describe: 'Skip visiting business websites for email extraction (much faster).',
     })
+    .option('chrome-path', {
+      type: 'string',
+      describe: 'Path to a Chrome, Edge, Brave or Chromium executable to use.',
+    })
+    .option('install-browser', {
+      type: 'boolean',
+      describe: 'Download (or repair) Chrome for GeoLeads, then exit. No query needed.',
+    })
     .example('geoleads "restaurants in Delhi" --limit=10 --output=results.xlsx', '')
     .example('geoleads "coffee shops in NYC" -l 5 -o cafes.xlsx --headful', '')
     .example('', '')
@@ -135,5 +143,5 @@ export function parseArgs(): ParsedArgs {
     );
   }
 
-  return { query, limit, output, headful, batchMode, cities, keywords, multiKeywordMode, concurrency, fast, skipEmails };
+  return { query, limit, output, headful, batchMode, cities, keywords, multiKeywordMode, concurrency, fast, skipEmails, chromePath: argv['chrome-path'] };
 }

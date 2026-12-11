@@ -30,11 +30,21 @@ import { scrapeGoogleMaps } from './scraper/mapsScraper';
 import { deduplicateBusinesses } from './parser/extractData';
 import { exportToExcel, exportBatchToExcel, exportMultiKeywordBatchToExcel } from './exporter/excelExport';
 import logger from './utils/logger';
+import { AutoSaver, installExitHandlers } from './utils/autosave';
+import { ensureBrowser, downloadChrome, BrowserNotFoundError } from './scraper/browser';
 import { setSpeed } from './utils/delay';
 import type { Business } from './types';
 
 async function main(): Promise<void> {
+  installExitHandlers();
   logger.banner();
+
+  if (process.argv.includes('--install-browser')) {
+    const executable = await downloadChrome(true);
+    await ensureBrowser(executable);
+    logger.success('Browser is ready.');
+    return;
+  }
 
   let args;
   try {
@@ -44,13 +54,16 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const { query, limit, output, headful, batchMode, cities, keywords, multiKeywordMode, concurrency, fast, skipEmails } = args;
+  const { query, limit, output, headful, batchMode, cities, keywords, multiKeywordMode, concurrency, fast, skipEmails, chromePath } = args;
 
   // Apply fast mode
   if (fast) {
     setSpeed(0.25); // 4x faster delays
     logger.warn('Fast mode enabled — delays reduced by 75%. Higher detection risk.');
   }
+
+  // Fail early, with instructions, rather than once per query
+  await ensureBrowser(chromePath);
 
   if (multiKeywordMode) {
     // Multi-keyword × multi-city mode
@@ -80,11 +93,18 @@ async function runSingleMode(query: string, limit: number, output: string, headf
 
   logger.status('Starting scraper...');
 
+  let collected: Business[] = [];
+  const saver = new AutoSaver(() => exportToExcel(deduplicateBusinesses(collected), output));
+
   const rawResults = await scrapeGoogleMaps(query, limit, {
     headful,
     skipEmails,
     onProgress: (current: number, total: number) => {
       logger.status(`Processing listing ${current}/${total}...`);
+    },
+    onUpdate: (results) => {
+      collected = results;
+      saver.markDirty();
     },
   });
 
@@ -109,9 +129,10 @@ async function runSingleMode(query: string, limit: number, output: string, headf
 
   // Export
   logger.status('Exporting to Excel...');
+  let savedPath: string;
   try {
-    await exportToExcel(results, output);
-    logger.statusDone('Excel export complete!');
+    savedPath = await saver.finish();
+    logger.statusDone(`Excel file saved: ${savedPath}`);
   } catch (err) {
     logger.statusFail('Excel export failed.');
     logger.error((err as Error).message);
@@ -125,7 +146,7 @@ async function runSingleMode(query: string, limit: number, output: string, headf
     succeeded: results.length,
     duplicatesRemoved: dupeCount,
     elapsedMs: elapsed,
-    outputPath: output,
+    outputPath: savedPath,
   });
 }
 
@@ -150,15 +171,18 @@ async function runBatchMode(queryTemplate: string, limit: number, output: string
 
   const startTime = Date.now();
 
-  let cityDataMap: Map<string, Business[]>;
+  const progress: BatchProgress = { data: new Map(), inProgress: new Set() };
+  const saver = new AutoSaver(() => exportBatchToExcel(inCityOrder(progress.data, cities), output));
+  progress.onUpdate = () => saver.markDirty();
 
   if (concurrency <= 1) {
     // Sequential mode (original behavior)
-    cityDataMap = await runSequentialBatch(queryTemplate, limit, headful, cities, skipEmails);
+    await runSequentialBatch(queryTemplate, limit, headful, cities, skipEmails, progress);
   } else {
     // Parallel mode with worker pool
-    cityDataMap = await runParallelBatch(queryTemplate, limit, headful, cities, concurrency, skipEmails);
+    await runParallelBatch(queryTemplate, limit, headful, cities, concurrency, skipEmails, progress);
   }
+  const cityDataMap = progress.data;
 
   // Count total
   let totalScraped = 0;
@@ -169,9 +193,10 @@ async function runBatchMode(queryTemplate: string, limit: number, output: string
   // Export
   logger.status('Exporting all cities to Excel...');
 
+  let savedPath: string;
   try {
-    await exportBatchToExcel(cityDataMap, output);
-    logger.statusDone('Batch Excel export complete!');
+    savedPath = await saver.finish();
+    logger.statusDone(`Excel file saved: ${savedPath}`);
   } catch (err) {
     logger.statusFail('Batch Excel export failed.');
     logger.error((err as Error).message);
@@ -184,7 +209,7 @@ async function runBatchMode(queryTemplate: string, limit: number, output: string
     total: totalScraped,
     succeeded: totalScraped,
     elapsedMs: elapsed,
-    outputPath: output,
+    outputPath: savedPath,
     outputSheets: cityDataMap.size,
   });
 }
@@ -256,12 +281,20 @@ async function runMultiKeywordMode(
     const keywordQuery = queryTemplate.replace(/\[keyword\]/gi, keyword);
 
     // Scrape all cities for this keyword using the parallel worker pool
-    let cityDataMap: Map<string, Business[]>;
+    const progress: BatchProgress = { data: new Map(), inProgress: new Set() };
+    const saver = new AutoSaver(async () => {
+      const keywordMap = new Map([[keyword, inCityOrder(progress.data, cities)]]);
+      const [file] = await exportMultiKeywordBatchToExcel(keywordMap, output, progress.inProgress);
+      return file;
+    });
+    progress.onUpdate = () => saver.markDirty();
+
     if (concurrency <= 1) {
-      cityDataMap = await runSequentialBatch(keywordQuery, limit, headful, cities, skipEmails);
+      await runSequentialBatch(keywordQuery, limit, headful, cities, skipEmails, progress);
     } else {
-      cityDataMap = await runParallelBatch(keywordQuery, limit, headful, cities, concurrency, skipEmails);
+      await runParallelBatch(keywordQuery, limit, headful, cities, concurrency, skipEmails, progress);
     }
+    const cityDataMap = progress.data;
 
     // Count leads for this keyword
     let keywordTotal = 0;
@@ -271,12 +304,8 @@ async function runMultiKeywordMode(
     grandTotal += keywordTotal;
 
     // Export this keyword immediately (memory-efficient: release after export)
-    const keywordMap = new Map<string, Map<string, Business[]>>();
-    keywordMap.set(keyword, cityDataMap);
-
     try {
-      const files = await exportMultiKeywordBatchToExcel(keywordMap, output);
-      allFiles.push(...files);
+      allFiles.push(await saver.finish());
     } catch (err) {
       logger.error(`Export failed for keyword "${keyword}": ${(err as Error).message}`);
     }
@@ -300,11 +329,29 @@ async function runMultiKeywordMode(
   });
 }
 
+/** Results of a batch while it runs. */
+interface BatchProgress {
+  data: Map<string, Business[]>;
+  /** Cities being scraped right now */
+  inProgress: Set<string>;
+  onUpdate?: () => void;
+}
+
+/** Parallel workers finish in any order; list cities as the user did. */
+function inCityOrder(data: Map<string, Business[]>, cities: string[]): Map<string, Business[]> {
+  const ordered = new Map<string, Business[]>();
+  for (const city of cities) {
+    const results = data.get(city);
+    if (results) ordered.set(city, deduplicateBusinesses(results));
+  }
+  return ordered;
+}
+
 /**
  * Run batch cities one at a time (original sequential behavior).
  */
-async function runSequentialBatch(queryTemplate: string, limit: number, headful: boolean, cities: string[], skipEmails: boolean): Promise<Map<string, Business[]>> {
-  const cityDataMap = new Map<string, Business[]>();
+async function runSequentialBatch(queryTemplate: string, limit: number, headful: boolean, cities: string[], skipEmails: boolean, progress: BatchProgress): Promise<void> {
+  const cityDataMap = progress.data;
 
   for (let c = 0; c < cities.length; c++) {
     const city = cities[c];
@@ -314,6 +361,7 @@ async function runSequentialBatch(queryTemplate: string, limit: number, headful:
     logger.info(`Query: "${actualQuery}"`);
 
     logger.status(`Scraping ${city}...`);
+    progress.inProgress.add(city);
 
     const rawResults = await scrapeGoogleMaps(actualQuery, limit, {
       headful,
@@ -321,7 +369,12 @@ async function runSequentialBatch(queryTemplate: string, limit: number, headful:
       onProgress: (current: number, total: number) => {
         logger.status(`[${city}] Processing listing ${current}/${total}...`);
       },
+      onUpdate: (results) => {
+        cityDataMap.set(city, results);
+        progress.onUpdate?.();
+      },
     });
+    progress.inProgress.delete(city);
 
     // Clear status line
     process.stdout.write('\r\x1b[K');
@@ -345,16 +398,14 @@ async function runSequentialBatch(queryTemplate: string, limit: number, headful:
       await new Promise<void>((r) => setTimeout(r, 3000 + Math.random() * 2000));
     }
   }
-
-  return cityDataMap;
 }
 
 /**
  * Run batch cities in parallel using a worker pool.
  * At most `concurrency` cities are scraped simultaneously.
  */
-async function runParallelBatch(queryTemplate: string, limit: number, headful: boolean, cities: string[], concurrency: number, skipEmails: boolean): Promise<Map<string, Business[]>> {
-  const cityDataMap = new Map<string, Business[]>();
+async function runParallelBatch(queryTemplate: string, limit: number, headful: boolean, cities: string[], concurrency: number, skipEmails: boolean, progress: BatchProgress): Promise<void> {
+  const cityDataMap = progress.data;
   const totalCities = cities.length;
 
   // Track progress
@@ -370,6 +421,7 @@ async function runParallelBatch(queryTemplate: string, limit: number, headful: b
     const actualQuery = queryTemplate.replace(/\[city\]/gi, city);
     const prefix = `[${city}] `;
 
+    progress.inProgress.add(city);
     logger.info(`${prefix}Starting scrape → "${actualQuery}"`);
 
     try {
@@ -378,6 +430,10 @@ async function runParallelBatch(queryTemplate: string, limit: number, headful: b
         skipEmails,
         logPrefix: prefix,
         onProgress: null, // Don't use spinners in parallel mode (they'd conflict)
+        onUpdate: (results) => {
+          cityDataMap.set(city, results);
+          progress.onUpdate?.();
+        },
       });
 
       if (rawResults.length === 0) {
@@ -394,8 +450,9 @@ async function runParallelBatch(queryTemplate: string, limit: number, headful: b
       }
     } catch (err) {
       logger.error(`${prefix}Failed: ${(err as Error).message}`);
-      cityDataMap.set(city, []);
+      if (!cityDataMap.has(city)) cityDataMap.set(city, []);
     }
+    progress.inProgress.delete(city);
 
     completed++;
     logger.progress(completed, totalCities, `${completed}/${totalCities} cities done`);
@@ -422,19 +479,9 @@ async function runParallelBatch(queryTemplate: string, limit: number, headful: b
 
   // Wait for all workers to finish
   await Promise.all(workers);
-
-  // Reorder results to match original city order
-  const orderedMap = new Map<string, Business[]>();
-  for (const city of cities) {
-    if (cityDataMap.has(city)) {
-      orderedMap.set(city, cityDataMap.get(city)!);
-    }
-  }
-
-  return orderedMap;
 }
 
 main().catch((err: Error) => {
-  logger.error(`Fatal error: ${err.message}`);
+  logger.error(err instanceof BrowserNotFoundError ? err.message : `Fatal error: ${err.message}`);
   process.exit(1);
 });

@@ -1,13 +1,11 @@
-import puppeteer from 'puppeteer-extra';
-import StealthPlugin from 'puppeteer-extra-plugin-stealth';
-import type { Browser, Page, HTTPRequest } from 'puppeteer';
+import type { Browser, Page, HTTPRequest } from 'puppeteer-core';
+import { launchBrowser } from './browser';
 import { extractEmails, extractSocialLinks } from '../parser/extractData';
 import { isSocialMediaUrl } from '../utils/validators';
 import { randomDelay, shortDelay, mediumDelay } from '../utils/delay';
+import { isStopping } from '../utils/autosave';
 import logger from '../utils/logger';
 import type { Business, ScrapeOptions } from '../types';
-
-puppeteer.use(StealthPlugin());
 
 const USER_AGENTS: string[] = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -22,7 +20,7 @@ function getRandomUA(): string {
 }
 
 export async function scrapeGoogleMaps(query: string, limit: number, opts: ScrapeOptions = {}): Promise<Business[]> {
-  const { headful = false, skipEmails = false, onProgress = null, logPrefix = '' } = opts;
+  const { headful = false, skipEmails = false, onProgress = null, onUpdate, logPrefix = '' } = opts;
   const businesses: Business[] = [];
   let browser: Browser | undefined;
 
@@ -40,16 +38,7 @@ export async function scrapeGoogleMaps(query: string, limit: number, opts: Scrap
 
     log.info(`Launching browser (${headful ? 'headful' : 'headless'} mode)...`);
 
-    browser = await puppeteer.launch({
-      headless: (headful ? false : 'new') as any,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-blink-features=AutomationControlled',
-        `--window-size=${vpW},${vpH}`,
-      ],
-      defaultViewport: { width: vpW, height: vpH },
-    }) as unknown as Browser;
+    browser = await launchBrowser({ headful, width: vpW, height: vpH });
 
     const page: Page = await browser.newPage() as unknown as Page;
     await page.setUserAgent(getRandomUA());
@@ -127,6 +116,7 @@ export async function scrapeGoogleMaps(query: string, limit: number, opts: Scrap
     // ── Step 3: Extract detail from each listing URL ──────────────
     let totalProcessed = 0;
     for (const url of urlsToScrape) {
+      if (isStopping()) break;
       try {
         totalProcessed++;
         if (onProgress) onProgress(totalProcessed, limit);
@@ -146,7 +136,7 @@ export async function scrapeGoogleMaps(query: string, limit: number, opts: Scrap
         log.progress(totalProcessed, urlsToScrape.length, info.name);
 
         let website = info.website || '';
-        let extractedSocials: Partial<Business> = {};
+        const extractedSocials: Partial<Business> = {};
 
         if (website && isSocialMediaUrl(website)) {
           log.warn(`Found social media URL instead of website: ${website}`);
@@ -159,40 +149,51 @@ export async function scrapeGoogleMaps(query: string, limit: number, opts: Scrap
           website = '';
         }
 
-        let email = '';
-        if (website && !skipEmails) {
-          const webData = await scrapeDataFromWebsite(browser, website);
-          email = webData.email || '';
-          extractedSocials = { ...extractedSocials, ...webData };
-        }
-
-        businesses.push({
+        const business: Business = {
           name: info.name,
           website: website,
           phone: info.phone || '',
-          email: email || '',
+          email: '',
           address: info.address || '',
           facebook: extractedSocials.facebook || '',
           instagram: extractedSocials.instagram || '',
           twitter: extractedSocials.twitter || '',
           linkedin: extractedSocials.linkedin || '',
-        });
+        };
+
+        // Record the lead before the slow website visit, so it is saved even if
+        // the run is stopped while looking for an email.
+        businesses.push(business);
+        onUpdate?.(businesses);
+
+        if (website && !skipEmails) {
+          const webData = await scrapeDataFromWebsite(browser, website);
+          business.email = webData.email || '';
+          business.facebook = webData.facebook || business.facebook;
+          business.instagram = webData.instagram || business.instagram;
+          business.twitter = webData.twitter || business.twitter;
+          business.linkedin = webData.linkedin || business.linkedin;
+          onUpdate?.(businesses);
+        }
 
         if (businesses.length >= limit) break;
         await randomDelay(1000, 2000);
       } catch (err) {
-        log.warn(`Error processing listing ${totalProcessed}: ${(err as Error).message}`);
+        if (!isStopping()) log.warn(`Error processing listing ${totalProcessed}: ${(err as Error).message}`);
       }
     }
 
   } catch (err) {
-    log.error(`Scraper error: ${(err as Error).message}`);
+    if (!isStopping()) log.error(`Scraper error: ${(err as Error).message}`);
   } finally {
     if (browser) {
-      await browser.close();
-      log.info('Browser closed.');
+      await browser.close().catch(() => {}); // a crashed browser must not discard results
+      if (!isStopping()) log.info('Browser closed.');
     }
   }
+
+  // The exit handler is saving and will end the process; don't let the caller race it.
+  if (isStopping()) await new Promise<never>(() => {});
 
   return businesses;
 }
